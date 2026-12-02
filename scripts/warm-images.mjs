@@ -18,6 +18,8 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { describeBackend, formatLine, startReport } from './warm-media-report.mjs';
+
 const args = Object.fromEntries(
   process.argv.slice(2).map((a) => {
     const m = a.match(/^--([^=]+)=(.*)$/);
@@ -177,7 +179,8 @@ function isRetryable(r) {
 }
 
 async function warmOnce(url) {
-  const started = Date.now();
+  const started = performance.now();
+  let ttfbMs = null;
   try {
     const res = await fetch(url, {
       method: 'GET',
@@ -185,7 +188,7 @@ async function warmOnce(url) {
       redirect: 'follow',
     });
     // fetch() resolves on headers — client TTFB (includes runner→CF path).
-    const ttfbMs = Date.now() - started;
+    ttfbMs = Math.round(performance.now() - started);
     const buf = await res.arrayBuffer();
     const type = res.headers.get('content-type') || '';
     // Workers Cache ([cache] + Cache-Control) surfaces as cf-cache-status.
@@ -202,9 +205,10 @@ async function warmOnce(url) {
       cache,
       colo,
       age: age != null && age !== '' ? age : null,
+      backend: res.headers.get('x-media-backend')?.trim().toLowerCase(),
       bytes: buf.byteLength,
       ttfbMs,
-      ms: Date.now() - started,
+      ms: Math.round(performance.now() - started),
       workerMs: workerMs != null && workerMs !== '' ? workerMs : null,
       bunnyMs: bunnyMs != null && bunnyMs !== '' ? bunnyMs : null,
     };
@@ -218,8 +222,8 @@ async function warmOnce(url) {
       colo: null,
       age: null,
       bytes: 0,
-      ttfbMs: Date.now() - started,
-      ms: Date.now() - started,
+      ttfbMs,
+      ms: Math.round(performance.now() - started),
       workerMs: null,
       bunnyMs: null,
       error: err instanceof Error ? err.message : String(err),
@@ -227,44 +231,15 @@ async function warmOnce(url) {
   }
 }
 
-async function warmOne(url) {
+async function warmOne(url, observe) {
   let last = await warmOnce(url);
+  observe(last, 1);
   for (let attempt = 1; attempt <= RETRIES && isRetryable(last); attempt++) {
     await delay(RETRY_MS * attempt);
     last = await warmOnce(url);
-    last.retries = attempt;
+    observe(last, attempt + 1);
   }
   return last;
-}
-
-function formatLine(i, count, r) {
-  const n = `[${i + 1}/${count}]`;
-  const kb = `${Math.round((r.bytes || 0) / 1024)}KB`;
-  const age = r.age != null ? ` age=${r.age}s` : '';
-  const retry = r.retries ? ` retry=${r.retries}` : '';
-  const colo = r.colo ? ` ${r.colo}` : '';
-  const path = (() => {
-    try {
-      return new URL(r.url).pathname;
-    } catch {
-      return r.url;
-    }
-  })();
-  if (r.status === 404 || r.status === 410) {
-    return `${n} SKIP ${String(r.cache).padEnd(12)}${colo} ${r.status} ${path}`;
-  }
-  if (!r.ok) {
-    return `${n} FAIL ${String(r.cache).padEnd(12)}${colo} ${r.status} ${r.type || ''} ${r.error || ''}${retry} ${path}`;
-  }
-  const ttfb =
-    r.ttfbMs != null ? ` ttfb=${String(r.ttfbMs).padStart(4)}ms` : '';
-  const totalMs = ` total=${String(r.ms).padStart(4)}ms`;
-  // On CF HIT these Worker/Bunny values are historical (from first cache fill).
-  const worker =
-    r.workerMs != null ? ` worker=${r.workerMs}ms` : '';
-  const bunny = r.bunnyMs != null ? ` bunny=${r.bunnyMs}ms` : '';
-  // Leading token is HIT/MISS/… — MISS is success for a warmer (fills the edge).
-  return `${n} ${String(r.cache).padEnd(12)}${colo} ${r.status} ${kb.padStart(6)}${ttfb}${totalMs}${worker}${bunny}${age}${retry} ${path}`;
 }
 
 async function mapPool(items, concurrency, fn) {
@@ -282,64 +257,80 @@ async function mapPool(items, concurrency, fn) {
   return out;
 }
 
-const rawUrls = await loadUrls();
-let urls = FROM_DISK
-  ? [...new Set(rawUrls)]
-  : [...new Set(rawUrls.filter(isMediaUrl))];
-if (Number.isFinite(LIMIT)) urls = urls.slice(0, LIMIT);
+async function main(report) {
+  const rawUrls = await loadUrls();
+  let urls = FROM_DISK
+    ? [...new Set(rawUrls)]
+    : [...new Set(rawUrls.filter(isMediaUrl))];
+  if (Number.isFinite(LIMIT)) urls = urls.slice(0, LIMIT);
 
-const source = FROM_DISK ? 'public/images+media' : LIST ? `--list=${LIST}` : 'sitemap image:loc';
-console.log(
-  `Warming ${urls.length} image(s) on ${ORIGIN} from ${source} (concurrency ${CONCURRENCY}, delay ${DELAY_MS}ms)`
-);
-if (urls.length === 0) {
-  console.error('No image URLs found.');
-  process.exit(1);
+  const source = FROM_DISK ? 'public/images+media' : LIST ? `--list=${LIST}` : 'sitemap image:loc';
+  console.log(
+    `Warming ${urls.length} image(s) on ${ORIGIN} from ${source} (concurrency ${CONCURRENCY}, delay ${DELAY_MS}ms)`
+  );
+  if (urls.length === 0) {
+    throw new Error('No image URLs found.');
+  }
+
+  let blocked = false;
+  let reportedColo = false;
+  const results = await mapPool(urls, CONCURRENCY, async (url, i) => {
+    if (blocked) {
+      return {
+        url,
+        ok: false,
+        status: 0,
+        type: '',
+        cache: 'NONE',
+        colo: null,
+        age: null,
+        bytes: 0,
+        ms: 0,
+        skipped: true,
+      };
+    }
+    const r = await warmOne(url, (result, attempt) => {
+      Object.assign(result, describeBackend(result.backend, result.cache), { attempt });
+      report.record(result);
+      console.log(formatLine(i, urls.length, result));
+    });
+    if (!reportedColo && r.colo) {
+      console.log(`CF colo: ${r.colo}`);
+      reportedColo = true;
+    }
+    // Only abort the run on hard blocks (Imunify/WAF). Transient fetch failures continue.
+    if (STOP_STATUSES.has(r.status)) {
+      blocked = true;
+    }
+    if (DELAY_MS) await delay(DELAY_MS);
+    return r;
+  });
+
+  const ok = results.filter((r) => r.ok).length;
+  const skip = results.filter((r) => r.status === 404 || r.status === 410).length;
+  const fail = results.filter(
+    (r) => !r.ok && !r.skipped && r.status !== 404 && r.status !== 410
+  ).length;
+  const hit = results.filter((r) => r.ok && /^(HIT|STALE|REVALIDATED)$/i.test(r.cache || '')).length;
+  const miss = results.filter((r) => r.ok && /^(MISS|EXPIRED)$/i.test(r.cache || '')).length;
+  const none = results.filter((r) => r.ok && r.cache === 'NONE').length;
+  const colos = [...new Set(results.map((r) => r.colo).filter(Boolean))];
+  console.log(
+    `\nDone. ok=${ok} fail=${fail} skip=${skip} HIT=${hit} MISS=${miss} (MISS is fine — filled cache) no-cf-header=${none}${blocked ? ' (stopped early: hard block)' : ''}`
+  );
+  console.log(`CF colo(s): ${colos.length ? colos.join(', ') : 'unknown'}`);
+  // Fail the job only on hard block, or if more than a few soft failures remain after retries.
+  if (blocked || fail > 5) process.exitCode = 1;
+
 }
 
-let blocked = false;
-let reportedColo = false;
-const results = await mapPool(urls, CONCURRENCY, async (url, i) => {
-  if (blocked) {
-    return {
-      url,
-      ok: false,
-      status: 0,
-      type: '',
-      cache: 'NONE',
-      colo: null,
-      age: null,
-      bytes: 0,
-      ms: 0,
-      skipped: true,
-    };
-  }
-  const r = await warmOne(url);
-  if (!reportedColo && r.colo) {
-    console.log(`CF colo: ${r.colo}`);
-    reportedColo = true;
-  }
-  console.log(formatLine(i, urls.length, r));
-  // Only abort the run on hard blocks (Imunify/WAF). Transient fetch failures continue.
-  if (STOP_STATUSES.has(r.status)) {
-    blocked = true;
-  }
-  if (DELAY_MS) await delay(DELAY_MS);
-  return r;
-});
-
-const ok = results.filter((r) => r.ok).length;
-const skip = results.filter((r) => r.status === 404 || r.status === 410).length;
-const fail = results.filter(
-  (r) => !r.ok && !r.skipped && r.status !== 404 && r.status !== 410
-).length;
-const hit = results.filter((r) => r.ok && /^(HIT|STALE|REVALIDATED)$/i.test(r.cache || '')).length;
-const miss = results.filter((r) => r.ok && /^(MISS|EXPIRED)$/i.test(r.cache || '')).length;
-const none = results.filter((r) => r.ok && r.cache === 'NONE').length;
-const colos = [...new Set(results.map((r) => r.colo).filter(Boolean))];
-console.log(
-  `\nDone. ok=${ok} fail=${fail} skip=${skip} HIT=${hit} MISS=${miss} (MISS is fine — filled cache) no-cf-header=${none}${blocked ? ' (stopped early: hard block)' : ''}`
-);
-console.log(`CF colo(s): ${colos.length ? colos.join(', ') : 'unknown'}`);
-// Fail the job only on hard block, or if more than a few soft failures remain after retries.
-if (blocked || fail > 5) process.exitCode = 1;
+const report = startReport(String(args['report-dir'] || 'reports/warm-images'), String(args.pass || '1'));
+let runError;
+try {
+  await main(report);
+} catch (error) {
+  runError = error;
+  throw error;
+} finally {
+  report.finish(runError);
+}
