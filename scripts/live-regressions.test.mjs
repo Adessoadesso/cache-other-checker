@@ -139,3 +139,21 @@ test('HTML regression orchestration uses representation validators and fails mis
   assert.ok(traces.some(({ label, headers }) =>
     label === 'HTML gzip HEAD if-none-match' && headers['if-none-match'] === 'W/"gzip"'));
 });
+
+test('watch schema checker counts graph entities and rejects iframe content URLs', async () => {
+  const { parse, watchVideoIssues } = await import('./live-regressions.mjs');
+  const expected = {
+    name: 'Dublin walk', description: 'A walk along the Liffey.',
+    thumbnailUrl: 'https://example.com/dublin.jpg', uploadDate: '2026-10-31T12:12:35.448Z',
+    embedUrl: 'https://player.mediadelivery.net/embed/1/id?autoplay=false',
+    url: 'https://example.com/live/watch/id',
+  };
+  const entry = { '@type': ['Thing', 'VideoObject'], ...expected };
+  const schema = (graph) => parse('html', Buffer.from(
+    `<script type="application/ld+json">${JSON.stringify({ '@graph': graph })}</script>
+    <iframe src="${expected.embedUrl}"></iframe>`)).videos;
+  assert.deepEqual(watchVideoIssues(schema([entry]), expected), []);
+  assert.match(watchVideoIssues(schema([entry, entry]), expected)[0], /found 2/);
+  assert.ok(watchVideoIssues(schema([{ ...entry, thumbnailUrl: '' }]), expected).includes('thumbnailUrl'));
+  assert.ok(watchVideoIssues(schema([{ ...entry, contentUrl: expected.embedUrl.split('?')[0] }]), expected).includes('contentUrl'));
+});

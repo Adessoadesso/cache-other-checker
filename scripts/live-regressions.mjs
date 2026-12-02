@@ -113,6 +113,39 @@ export function pageInfo(body) {
   };
 }
 
+export function watchVideoIssues(videos, expected) {
+  if (videos.length !== 1) return [`Expected one VideoObject, found ${videos.length}`];
+  const [video] = videos;
+  const issues = [];
+  for (const field of ['name', 'description', 'thumbnailUrl', 'uploadDate', 'embedUrl', 'url']) {
+    if (typeof video[field] !== 'string' || !video[field].trim() || video[field] !== expected[field]) {
+      issues.push(field);
+    }
+  }
+  for (const field of ['thumbnailUrl', 'embedUrl', 'url']) {
+    if (!URL.canParse(video[field]) || new URL(video[field]).protocol !== 'https:') issues.push(`${field} HTTPS`);
+  }
+  if (!Number.isFinite(Date.parse(video.uploadDate)) || !/T.+(?:Z|[+-]\d{2}:\d{2})$/.test(video.uploadDate)) {
+    issues.push('uploadDate timezone');
+  }
+  if (video.duration !== undefined || expected.durationSeconds != null) {
+    const duration = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(video.duration);
+    const seconds = duration && Number(duration[1] || 0) * 3600 +
+      Number(duration[2] || 0) * 60 + Number(duration[3] || 0);
+    if (!seconds || (expected.durationSeconds != null && seconds !== Number(expected.durationSeconds))) {
+      issues.push('duration');
+    }
+  }
+  if (video.contentUrl !== undefined) {
+    const url = URL.canParse(video.contentUrl) && new URL(video.contentUrl);
+    const player = URL.canParse(video.embedUrl) && new URL(video.embedUrl);
+    if (!url || url.protocol !== 'https:' ||
+        (player && url.origin === player.origin && url.pathname === player.pathname) ||
+        /\/(?:embed|iframe)(?:\/|$)/i.test(url.pathname)) issues.push('contentUrl');
+  }
+  return issues;
+}
+
 export const noindex = (value) => /(?:^|[\s,:])(?:noindex|none)(?=$|[\s,])/i.test(value || '');
 
 export function mediaInfo(body, contentType) {
@@ -347,6 +380,23 @@ export async function regressions(origin, get, existingMedia) {
     if (isStatic) await conditional(url, kind, result, { 'accept-encoding': 'identity' }, ['GET']);
     return data;
   }
+  async function watchVideo(expected) {
+    const { url, thumbnailUrl } = expected;
+    const label = 'Watch VideoObject';
+    const result = await request(label, url, { headers: { 'accept-encoding': 'identity' } });
+    if (!status(label, url, result, 200)) return;
+    content(url, result, { label });
+    const { videos, tags } = parse('html', result.body);
+    const issues = watchVideoIssues(videos, expected);
+    if (!tags.some(([tag, attrs]) => tag === 'iframe' && attrs.src === expected.embedUrl)) {
+      issues.push('iframe src');
+    }
+    if (!check(label, url, 'one complete VideoObject matching sitemap metadata', issues, !issues.length)) return;
+    const thumbnail = await request('Watch thumbnail', thumbnailUrl);
+    if (!status('Watch thumbnail', thumbnailUrl, thumbnail, 200)) return;
+    const info = mediaInfo(thumbnail.body, thumbnail.row.headers['content-type']);
+    check('Watch thumbnail', thumbnailUrl, 'decodable image matching Content-Type', info, info.valid);
+  }
   async function sitemaps() {
     const url = absolute('/sitemap-index.xml');
     const index = await xml(url, 'Sitemap index', true);
@@ -367,6 +417,18 @@ export async function regressions(origin, get, existingMedia) {
         { root: data.root, locations: data.locations.length, videos: data.videos },
         data.root === sitemapNS + 'urlset' && data.locations.length > 0 &&
           data.locations.every(localUrl) && (!video || data.videos > 0));
+      if (video) {
+        const day = Math.floor(Date.now() / 86_400_000);
+        for (const prefix of ['/live/watch/', '/videos/']) {
+          const candidates = data.videoEntries.filter(({ url }) =>
+            localUrl(url) && new URL(url).pathname.startsWith(prefix));
+          if (check('Watch sitemap coverage', child, `at least one ${prefix} watch page`,
+            candidates.length, candidates.length > 0)) {
+            const entry = candidates[day % candidates.length];
+            await task('Watch VideoObject', entry.url, () => watchVideo(entry))();
+          }
+        }
+      }
       images.push(...data.images);
     })));
     if (!check('Image sitemap entries', url, 'nonempty same-origin image locations', images.length,

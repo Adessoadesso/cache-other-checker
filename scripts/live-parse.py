@@ -14,10 +14,14 @@ class Page(HTMLParser):
         self.script = False
         self.messages = []
         self.message = None
+        self.json_ld = None
+        self.videos = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         self.tags.append((tag, attrs))
+        if tag == "script" and (attrs.get("type") or "").lower() == "application/ld+json":
+            self.json_ld = []
         self.script = self.script or tag in ("script", "style")
         classes = set((attrs.get("class") or "").split())
         form_classes = {
@@ -31,12 +35,17 @@ class Page(HTMLParser):
             self.message = (attrs.get("id") or " ".join(sorted(classes)), tag, [])
 
     def handle_data(self, data):
+        if self.json_ld is not None:
+            self.json_ld.append(data)
         if not self.script:
             self.pending |= "photo pending" in " ".join(data.lower().split())
             if self.message:
                 self.message[2].append(data)
 
     def handle_endtag(self, tag):
+        if tag == "script" and self.json_ld is not None:
+            self.videos.extend(video_objects(json.loads("".join(self.json_ld))))
+            self.json_ld = None
         if tag in ("script", "style"):
             self.script = False
         if self.message and self.message[1] == tag:
@@ -44,6 +53,18 @@ class Page(HTMLParser):
             if "".join(data).strip():
                 self.messages.append(name)
             self.message = None
+
+
+def video_objects(node):
+    if isinstance(node, dict):
+        types = node.get("@type")
+        if types == "VideoObject" or isinstance(types, list) and "VideoObject" in types:
+            yield node
+        for child in node.values():
+            yield from video_objects(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from video_objects(child)
 
 
 def xml_info(data):
@@ -61,6 +82,15 @@ def xml_info(data):
         "locations": [e.findtext(sm + "loc") for e in entries],
         "images": [e.findtext(img + "loc") for e in root.iter(img + "image")],
         "videos": len(list(root.iter(video + "video"))),
+        "videoEntries": [
+            {"url": e.findtext(sm + "loc"), "name": item.findtext(video + "title"),
+             "description": item.findtext(video + "description"),
+             "thumbnailUrl": item.findtext(video + "thumbnail_loc"),
+             "embedUrl": item.findtext(video + "player_loc"),
+             "uploadDate": item.findtext(video + "publication_date"),
+             "durationSeconds": item.findtext(video + "duration")}
+            for e in entries for item in e.findall(video + "video")
+        ],
         "items": [
             {"link": e.findtext("link"), "title": e.findtext("title"),
              "media": [m.attrib for m in e.findall(media + "content")]}
@@ -94,5 +124,5 @@ if __name__ == "__main__":
     else:
         page = Page()
         page.feed(data.decode("utf-8"))
-        result = {"tags": page.tags, "pending": page.pending, "messages": page.messages}
+        result = {"tags": page.tags, "pending": page.pending, "messages": page.messages, "videos": page.videos}
     print(json.dumps(result))
