@@ -5,9 +5,11 @@
  *   npm run check:live
  *   node scripts/check-live.mjs --origin=https://panoramicireland.com
  */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { makeClient, regressions, timingStats } from './live-regressions.mjs';
 
 const args = Object.fromEntries(
   process.argv.slice(2).map((a) => {
@@ -72,23 +74,14 @@ function sameUrl(a, b) {
   return normPath(a) === normPath(b);
 }
 
-async function fetchManual(url, { method = 'GET' } = {}) {
-  const res = await fetch(url, {
-    method,
-    headers: {
-      'user-agent': UA,
-      accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-      'accept-language': 'en-GB,en;q=0.9',
-    },
-    redirect: 'manual',
-  });
-  // Drain body on GET so connections stay healthy.
-  if (method === 'GET' && res.status < 300) {
-    await res.arrayBuffer().catch(() => {});
-  } else if (method === 'GET' && res.body) {
-    await res.arrayBuffer().catch(() => {});
-  }
-  return res;
+const { get, requests } = makeClient({
+  'user-agent': UA,
+  accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  'accept-language': 'en-GB,en;q=0.9',
+});
+
+async function fetchManual(url, options) {
+  return (await get(url, options)).response;
 }
 
 /**
@@ -318,11 +311,10 @@ async function checkSampleMedia() {
 const started = Date.now();
 console.log(`check:live → ${ORIGIN}\n`);
 
-const checks = [
-  ...(await checkHtmlSmoke()),
-  ...(await checkSynonymHops()),
-  ...(await checkSampleMedia()),
-];
+const [htmlSmoke, synonyms, sampleMedia, production] = await Promise.all([
+  checkHtmlSmoke(), checkSynonymHops(), checkSampleMedia(), regressions(ORIGIN, get, SAMPLE_MEDIA),
+]);
+const checks = [...htmlSmoke, ...synonyms, ...sampleMedia];
 
 // Imunify 403s GitHub-hosted runners when the HTML edge cache misses.
 // Worker media still returns 200, which distinguishes a blocked runner from a site outage.
@@ -355,9 +347,37 @@ if (html403.length && !htmlOk && mediaOk) {
   }
 }
 
+for (const c of checks) {
+  const match = / \/\S*/.exec(c.name);
+  c.url = match ? abs(match[0].trim()) : ORIGIN;
+  c.expected = c.name.startsWith('synonym ') ? 'configured redirect followed by HTTP 200'
+    : 'HTTP 200 and expected content/cache headers';
+  c.actual = c.detail;
+  if (c.detail.includes('warn only')) c.warn = true;
+}
+checks.push(...production);
+const performance = timingStats(requests);
+for (const r of requests.filter((r) => r.method === 'GET' && r.status === 200 &&
+  !r.error && (r.ttfbMs > 1500 || r.downloadMs > 3500))) {
+  checks.push({
+    name: 'Slow response', url: r.url, expected: 'TTFB ≤1500 ms and complete ≤3500 ms',
+    actual: { ttfbMs: r.ttfbMs, downloadMs: r.downloadMs },
+    detail: 'TTFB ' + r.ttfbMs + ' ms, complete ' + r.downloadMs + ' ms', ok: true, warn: true,
+  });
+}
+const initial = requests.filter((r) => r.label === 'Initial HTML identity' && r.attempt === 1 && r.status === 200);
+const initialHits = initial.filter((r) => r.headers['cf-cache-status'] === 'HIT').length;
+if (initial.length && initialHits / initial.length < 0.5) {
+  checks.push({
+    name: 'Initial HTML cache HIT rate', url: ORIGIN, expected: 'at least 50%',
+    actual: { hits: initialHits, count: initial.length },
+    detail: initialHits + '/' + initial.length + ' initial HTML requests were HIT', ok: true, warn: true,
+  });
+}
+
 let failed = 0;
 for (const c of checks) {
-  const label = c.warn ? 'WARN' : c.ok ? 'ok  ' : 'FAIL';
+  const label = c.warn ? 'WARN' : c.ok ? 'PASS' : 'FAIL';
   if (!c.ok) failed++;
   console.log(`[${label}] ${c.name}: ${c.detail}`);
   if (process.env.GITHUB_ACTIONS && !c.silent && (c.warn || !c.ok)) {
@@ -374,6 +394,9 @@ const report = {
   failed,
   total: checks.length,
   checks,
+  requests,
+  performance,
+  initialHtmlCache: { hits: initialHits, count: initial.length },
 };
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -384,3 +407,34 @@ await writeFile(outFile, JSON.stringify(report, null, 2), 'utf8');
 
 console.log(`\nDone. ok=${checks.length - failed} fail=${failed} → ${outFile}`);
 if (failed) process.exitCode = 1;
+
+if (process.env.GITHUB_STEP_SUMMARY) {
+  const cell = (value) => String(value ?? '').replace(/[&<>|\r\n]/g, (char) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '|': '&#124;', '\r': ' ', '\n': ' ' })[char]);
+  const counts = { PASS: 0, WARN: 0, FAIL: 0 };
+  const rows = checks.map((c) => {
+    const status = c.warn ? 'WARN' : c.ok ? 'PASS' : 'FAIL';
+    counts[status]++;
+    return '| ' + [status, c.name, c.url, c.expected,
+      typeof c.actual === 'string' ? c.actual : JSON.stringify(c.actual)].map(cell).join(' | ') + ' |';
+  });
+  const timings = Object.entries(performance).map(([state, data]) =>
+    '| ' + [state, data.count, data.ttfbMs.median, data.ttfbMs.p90,
+      data.downloadMs.median, data.downloadMs.p90].map((v) => v ?? '—').join(' | ') + ' |');
+  await appendFile(process.env.GITHUB_STEP_SUMMARY, [
+    '## Production live checks',
+    '',
+    Object.entries(counts).map(([status, count]) => status + ' ' + count).join(' · '),
+    '',
+    '| Status | Check | URL | Expected | Actual |',
+    '| --- | --- | --- | --- | --- |',
+    ...rows,
+    '',
+    '| CF cache | Samples | TTFB median (ms) | TTFB P90 (ms) | Complete median (ms) | Complete P90 (ms) |',
+    '| --- | ---: | ---: | ---: | ---: | ---: |',
+    ...timings,
+    '',
+    'Googlebot and Googlebot-Image checks simulate user-agent strings.',
+    '',
+  ].join('\n'));
+}

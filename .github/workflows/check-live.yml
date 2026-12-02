@@ -1,4 +1,4 @@
-# Daily smoke: HTML status, redirect loops, CF cache headers, sample media.
+# Daily read-only production smoke and regression checks.
 #
 # Manual: GitHub → Actions → "Check live (cache + redirects)" → Run workflow
 name: Check live (cache + redirects)
@@ -13,7 +13,7 @@ jobs:
   check-live:
     name: Live smoke checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -24,6 +24,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install image decoder
+        run: python -m pip install -r scripts/live-check-requirements.txt
+
+      - name: Test live checker
+        run: node --test scripts/live-regressions.test.mjs
 
       - name: Run live checks
         run: npm run check:live

@@ -277,3 +277,26 @@ project once the site itself is live:
   Home/Dublin SPPB JSON has been reviewed
 - Schema.org markup per tour/blog page (JSON-LD)
 - EAA/WCAG audit pass once real content and images are in
+
+## Production regression checks
+
+The **Check live (cache + redirects)** workflow runs at 06:00 UTC daily and supports manual dispatch on `develop`. It retains the original HTML, tag redirect, cache-header and media smoke checks. Run locally with Node 22.12+ and Python 3.12:
+
+```sh
+python -m pip install -r scripts/live-check-requirements.txt
+node --test scripts/live-regressions.test.mjs
+npm run check:live
+```
+
+The checker reads these production surfaces:
+
+- **HTML validators.** Home, About, the Galway Oyster Festival and Forty Foot articles, the Plassey article and the photography experiences landing page. Identity and gzip requests advertise `Accept: */*` to expose native validators. Each encoding uses its own current ETag from GET or an equivalent HEAD. Matching conditional GET and HEAD must return 304 with an empty body. Deliberately unmatched GETs must return 200. No ETag or deployment version is pinned.
+- **Server-rendered HTML.** Browser-shaped requests check canonical links, robots meta and response headers, expected image markup, the Plassey hero and both responsive formats, the “Photo pending” placeholder, populated hidden enquiry/comment/live/author/reservation messages, and Cloudflare JavaScript Detections injection. `/search` requires noindex in both the meta tag and response header.
+- **Images.** The fixed sample contains legacy originals and the Plassey original and responsive JPEG/WebP renditions. Three additional URLs rotate daily through sorted image entries in the production content sitemap. Image bodies must decode and match their declared type. The Dublin original is checked for embedded IPTC author and rights and the Plassey JPEGs are checked for XMP author and rights. Conditional GETs use each advertised ETag or Last-Modified validator. Missing both is a warning. A Bunny-to-R2 fallback, even from cache, fails the expected-backend check and must separately meet browser max-age ≤30 seconds, shared lifetime ≤120 seconds and Age within that lifetime. Set `LIVE_CHECK_R2_ONLY` to a comma-separated list of exact URL paths only when production configuration explicitly assigns them to R2. Those paths expect the plain `r2` backend. The checked-in sample expects Bunny.
+- **Crawler discovery.** Parses the sitemap index and up to eight listed children as XML. Static sitemaps must have an ETag and return 304. The video sitemap must expose video entries and does not need an ETag. The RSS feed must expose valid items and the three newest must include a same-site hero `media:content`. robots.txt must list the index and allow the sampled public pages, image and feeds. Requests with Googlebot and Googlebot-Image strings simulate user agents only. They do not establish verified Google crawler identities.
+
+`reports/live-check.json` retains the existing report fields and adds expected and actual results, request attempts, tracked HTTP headers, CF colo, wire and decoded body bytes, and per-cache-status timings. The Actions summary shows PASS, WARN and FAIL with the URL and outcome. FAIL makes the command exit nonzero. Read the recorded HTTP attempts before treating timeouts or server errors as production regressions. All failures and warnings still produce the JSON artifact.
+
+Timings use the local clock from request start to response headers (TTFB) and to the fully downloaded response, including connection setup where applicable. Successful 200 GETs are grouped by exact CF HIT, exact MISS and other statuses. P90 uses nearest rank. Server-Timing is recorded as received and can include values retained from the response that populated the cache. It does not feed the measured percentiles. TTFB over 1,500 ms, complete download over 3,500 ms or fewer than 50% initial HTML HITs are warnings. Missing performance samples are reported as empty groups.
+
+The request budget is 105 seconds. A request may try twice with four seconds per attempt and a 200 ms delay for transient transport errors or retryable HTTP statuses. Bodies are capped at 16 MiB and sampled images at 24 megapixels. The workflow uploads the report even if the check step fails.
